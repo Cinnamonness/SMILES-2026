@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 
 
 def split_data(
@@ -50,21 +50,30 @@ def split_data(
         Replace or extend the skeleton below.  The only contract is that the
         function returns the list described above.
     """
+    _ = df
+    _ = test_size
 
     idx = np.arange(len(y))
 
-    idx_train_val, idx_test = train_test_split(
-        idx,
-        test_size=test_size,
+    # Use 5-fold CV for a stabler estimate while keeping each test split large
+    # enough to remain representative on a small dataset.
+    n_splits = 5
+    splitter = StratifiedKFold(
+        n_splits=n_splits,
+        shuffle=True,
         random_state=random_state,
-        stratify=y,
     )
-    relative_val = val_size / (1.0 - test_size)
-    idx_train, idx_val = train_test_split(
-        idx_train_val,
-        test_size=relative_val,
-        random_state=random_state,
-        stratify=y[idx_train_val],
-    )
-    return [(idx_train, idx_val, idx_test)]
 
+    relative_val = min(0.3, max(0.1, val_size / (1.0 - 1.0 / n_splits)))
+    splits: list[tuple[np.ndarray, np.ndarray | None, np.ndarray]] = []
+
+    for fold_id, (idx_train_val, idx_test) in enumerate(splitter.split(idx, y)):
+        idx_train, idx_val = train_test_split(
+            idx_train_val,
+            test_size=relative_val,
+            random_state=random_state + fold_id,
+            stratify=y[idx_train_val],
+        )
+        splits.append((idx_train, idx_val, idx_test))
+
+    return splits

@@ -13,6 +13,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
 from sklearn.preprocessing import StandardScaler
 
@@ -27,28 +29,21 @@ class HallucinationProbe(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self._net: nn.Sequential | None = None  # built lazily in fit()
+        self._net: nn.Sequential | None = None
         self._scaler = StandardScaler()
-        self._threshold: float = 0.5  # tuned by fit_hyperparameters()
+        self._pca: PCA | None = None
+        self._clf: LogisticRegression | None = None
+        self._threshold: float = 0.5
 
-    # ------------------------------------------------------------------
-    # STUDENT: Replace or extend the network definition below.
-    # ------------------------------------------------------------------
     def _build_network(self, input_dim: int) -> None:
-        """Instantiate the network layers.
+        """Record input dimensionality for compatibility with ``nn.Module``.
 
-        Called once at the start of ``fit()`` when ``input_dim`` is known.
-
-        Args:
-            input_dim: Feature vector dimensionality.
+        The final classifier is a linear probabilistic model trained on a
+        PCA-compressed representation, which is more stable than a small MLP
+        on this dataset size.
         """
-        self._net = nn.Sequential(
-            nn.Linear(input_dim, 256),
-            nn.ReLU(),
-            nn.Linear(256, 1),
-        )
-
-    # ------------------------------------------------------------------
+        _ = input_dim
+        self._net = nn.Sequential(nn.Identity())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass — returns raw logits of shape ``(n_samples,)``.
@@ -63,7 +58,14 @@ class HallucinationProbe(nn.Module):
             raise RuntimeError(
                 "Network has not been built yet. Call fit() before forward()."
             )
-        return self._net(x).squeeze(-1)
+        if self._clf is None or self._pca is None:
+            raise RuntimeError("Classifier has not been fit yet.")
+
+        x_np = x.detach().cpu().numpy()
+        x_scaled = self._scaler.transform(x_np)
+        x_reduced = self._pca.transform(x_scaled)
+        logits = self._clf.decision_function(x_reduced)
+        return torch.from_numpy(np.asarray(logits, dtype=np.float32))
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> "HallucinationProbe":
         """Train the probe on labelled feature vectors.
@@ -80,31 +82,20 @@ class HallucinationProbe(nn.Module):
             ``self`` (for method chaining).
         """
         X_scaled = self._scaler.fit_transform(X)
-
         self._build_network(X_scaled.shape[1])
 
-        X_t = torch.from_numpy(X_scaled).float()
-        y_t = torch.from_numpy(y.astype(np.float32))
+        n_components = min(128, X_scaled.shape[0] - 1, X_scaled.shape[1])
+        self._pca = PCA(n_components=n_components, random_state=42)
+        X_reduced = self._pca.fit_transform(X_scaled)
 
-        # Weight positive examples by neg/pos ratio to handle class imbalance.
-        n_pos = int(y.sum())
-        n_neg = len(y) - n_pos
-        pos_weight = torch.tensor([n_neg / max(n_pos, 1)], dtype=torch.float32)
-        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-
-        # ------------------------------------------------------------------
-        # STUDENT: Replace or extend the training loop below.
-        # ------------------------------------------------------------------
-        optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
-
-        self.train()
-        for _ in range(200):
-            optimizer.zero_grad()
-            logits = self(X_t)
-            loss = criterion(logits, y_t)
-            loss.backward()
-            optimizer.step()
-        # ------------------------------------------------------------------
+        self._clf = LogisticRegression(
+            C=1.0,
+            class_weight="balanced",
+            max_iter=5000,
+            random_state=42,
+            solver="lbfgs",
+        )
+        self._clf.fit(X_reduced, y)
 
         self.eval()
         return self
@@ -129,7 +120,6 @@ class HallucinationProbe(nn.Module):
         """
         probs = self.predict_proba(X_val)[:, 1]
 
-        # Candidate thresholds: unique predicted probabilities plus a coarse grid.
         candidates = np.unique(np.concatenate([probs, np.linspace(0.0, 1.0, 101)]))
 
         best_threshold = 0.5
@@ -169,10 +159,10 @@ class HallucinationProbe(nn.Module):
             estimated probability of the hallucinated class (label 1).
             Used to compute AUROC.
         """
-        X_scaled = self._scaler.transform(X)
-        X_t = torch.from_numpy(X_scaled).float()
-        with torch.no_grad():
-            logits = self(X_t)
-            prob_pos = torch.sigmoid(logits).numpy()
-        return np.stack([1.0 - prob_pos, prob_pos], axis=1)
+        if self._clf is None or self._pca is None:
+            raise RuntimeError("Probe has not been fit yet.")
 
+        X_scaled = self._scaler.transform(X)
+        X_reduced = self._pca.transform(X_scaled)
+        prob_pos = self._clf.predict_proba(X_reduced)[:, 1]
+        return np.stack([1.0 - prob_pos, prob_pos], axis=1)

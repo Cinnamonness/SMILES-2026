@@ -18,6 +18,7 @@ single entry point called from the notebook.
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 
 def aggregate(
@@ -41,21 +42,74 @@ def aggregate(
         Replace or extend the skeleton below with alternative layer selection,
         token pooling (mean, max, weighted), or multi-layer fusion strategies.
     """
-    # ------------------------------------------------------------------
-    # STUDENT: Replace or extend the aggregation below.
-    # ------------------------------------------------------------------
+    valid_positions = attention_mask.to(device=hidden_states.device).bool()
+    valid_hidden = hidden_states[:, valid_positions, :]
+    seq_len = valid_hidden.size(1)
 
-    # Default: last real token of the final transformer layer.
-    layer = hidden_states[-1]          # (seq_len, hidden_dim)
+    # Late transformer layers usually carry the cleanest semantic signal,
+    # while one middle layer helps preserve intermediate uncertainty cues.
+    candidate_layers = [
+        hidden_states.size(0) - 1,
+        hidden_states.size(0) - 2,
+        hidden_states.size(0) - 4,
+        hidden_states.size(0) - 8,
+        max(1, hidden_states.size(0) // 2),
+    ]
+    selected_layers = sorted(
+        {max(1, min(hidden_states.size(0) - 1, idx)) for idx in candidate_layers}
+    )
 
-    # Find the index of the last real (non-padding) token.
-    real_positions = attention_mask.nonzero(as_tuple=False)  # (n_real, 1)
-    last_pos = int(real_positions[-1].item())                 # scalar index
+    tail_window = min(16, seq_len)
+    tail_hidden = valid_hidden[:, -tail_window:, :]
 
-    feature = layer[last_pos]          # (hidden_dim,)
+    pooled_vectors: list[torch.Tensor] = []
+    scalar_features: list[torch.Tensor] = []
 
-    return feature
-    # ------------------------------------------------------------------
+    for layer_idx in selected_layers:
+        layer_hidden = valid_hidden[layer_idx]
+        layer_tail = tail_hidden[layer_idx]
+
+        pooled_vectors.extend(
+            [
+                layer_hidden[-1],
+                layer_tail.mean(dim=0),
+                layer_tail.max(dim=0).values,
+                layer_hidden.mean(dim=0),
+            ]
+        )
+
+        token_norms = layer_hidden.norm(dim=-1)
+        scalar_features.extend(
+            [
+                token_norms.mean().unsqueeze(0),
+                token_norms.std(unbiased=False).unsqueeze(0),
+            ]
+        )
+
+    for prev_idx, next_idx in zip(selected_layers[:-1], selected_layers[1:]):
+        prev_last = valid_hidden[prev_idx, -1]
+        next_last = valid_hidden[next_idx, -1]
+        drift = 1.0 - F.cosine_similarity(
+            prev_last.unsqueeze(0), next_last.unsqueeze(0), dim=1
+        )
+        scalar_features.append(drift)
+
+    scalar_features.extend(
+        [
+            torch.tensor(
+                [float(seq_len)],
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            ),
+            torch.tensor(
+                [float(tail_window)],
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            ),
+        ]
+    )
+
+    return torch.cat([*pooled_vectors, *scalar_features], dim=0)
 
 
 def extract_geometric_features(
@@ -81,12 +135,38 @@ def extract_geometric_features(
         norms, inter-layer cosine similarity (representation drift), or
         sequence length.
     """
-    # ------------------------------------------------------------------
-    # STUDENT: Replace or extend the geometric feature extraction below.
-    # ------------------------------------------------------------------
+    valid_positions = attention_mask.to(device=hidden_states.device).bool()
+    valid_hidden = hidden_states[:, valid_positions, :]
+    seq_len = valid_hidden.size(1)
+    tail_window = min(16, seq_len)
+    tail_hidden = valid_hidden[:, -tail_window:, :]
 
-    # Placeholder: returns an empty tensor (no geometric features).
-    return torch.zeros(0)
+    layer_means = valid_hidden.mean(dim=1)
+    layer_norms = layer_means.norm(dim=-1)
+    tail_norms = tail_hidden.norm(dim=-1).mean(dim=1)
+
+    drift_features: list[torch.Tensor] = []
+    for idx in range(1, valid_hidden.size(0)):
+        prev_repr = layer_means[idx - 1]
+        next_repr = layer_means[idx]
+        drift = 1.0 - F.cosine_similarity(
+            prev_repr.unsqueeze(0), next_repr.unsqueeze(0), dim=1
+        )
+        drift_features.append(drift)
+
+    summary = [
+        layer_norms.mean().unsqueeze(0),
+        layer_norms.std(unbiased=False).unsqueeze(0),
+        tail_norms.mean().unsqueeze(0),
+        tail_norms.std(unbiased=False).unsqueeze(0),
+        torch.tensor(
+            [float(seq_len)],
+            dtype=hidden_states.dtype,
+            device=hidden_states.device,
+        ),
+    ]
+
+    return torch.cat([layer_norms, tail_norms, *drift_features, *summary], dim=0)
 
 
 def aggregation_and_feature_extraction(
@@ -113,7 +193,7 @@ def aggregation_and_feature_extraction(
         ``feature_dim = hidden_dim`` (or larger for multi-layer or geometric
         concatenations).
     """
-    agg_features = aggregate(hidden_states, attention_mask)  # (feature_dim,)
+    agg_features = aggregate(hidden_states, attention_mask)
 
     if use_geometric:
         geo_features = extract_geometric_features(hidden_states, attention_mask)
